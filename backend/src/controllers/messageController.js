@@ -94,17 +94,39 @@ export const sendMessage = async (req, res) => {
     message = await message.populate("chat");
     message = await message.populate("replyTo", "content image sender isDeleted");
 
-    await Chat.findByIdAndUpdate(chatId, { lastMessage: message._id });
+    // The database write is the durable acceptance point. Secondary updates
+    // and live notifications must not make the sender retry a stored message.
+    const sideEffects = await Promise.allSettled([
+      Chat.findByIdAndUpdate(chatId, { lastMessage: message._id }),
+      ChatUser.updateMany(
+        { chat: chatId, user: { $ne: req.user._id } },
+        { $inc: { unreadCount: 1 } },
+      ),
+      ChatUser.findOneAndUpdate(
+        { chat: chatId, user: req.user._id },
+        { unreadCount: 0, lastSeenAt: new Date() },
+      ),
+      Chat.findById(chatId).select("users"),
+    ]);
 
-    await ChatUser.updateMany(
-      { chat: chatId, user: { $ne: req.user._id } },
-      { $inc: { unreadCount: 1 } },
-    );
+    sideEffects.forEach((result) => {
+      if (result.status === "rejected") {
+        console.error("Post-message side effect failed:", result.reason);
+      }
+    });
 
-    await ChatUser.findOneAndUpdate(
-      { chat: chatId, user: req.user._id },
-      { unreadCount: 0, lastSeenAt: new Date() },
-    );
+    // Emit from the server, not from a second client-originated socket event.
+    // This guarantees retries do not broadcast the same message again.
+    const recipientChat =
+      sideEffects[3].status === "fulfilled" ? sideEffects[3].value : null;
+    if (req.io && recipientChat) {
+      const persistedMessage = message.toObject();
+      recipientChat.users.forEach((memberId) => {
+        if (memberId.toString() !== req.user._id.toString()) {
+          req.io.to(memberId.toString()).emit("message received", persistedMessage);
+        }
+      });
+    }
 
     res.status(201).json(message);
 
