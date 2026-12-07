@@ -1,6 +1,7 @@
 import Message from "../models/Message.js";
 import Chat from "../models/Chat.js";
 import ChatUser from "../models/ChatUser.js";
+import { isChatMember } from "../utils/chatAccess.js";
 import { embedMessageInBackground } from "../semantic-search/semanticService.js";
 
 /**
@@ -10,15 +11,23 @@ import { embedMessageInBackground } from "../semantic-search/semanticService.js"
  */
 export const sendMessage = async (req, res) => {
   const { content, chatId, image, replyTo } = req.body;
-  console.log("REQ BODY:", req.body);
+
   if (!chatId || (!content && !image)) {
-    return res.status(400).json({
-      message: "Message must have text or image",
-    });
+    return res.status(400).json({ message: "Message must have text or image" });
   }
 
   try {
-    // 1️⃣ Create message
+    if (!(await isChatMember(chatId, req.user._id))) {
+      return res.status(403).json({ message: "You are not a member of this chat" });
+    }
+
+    if (replyTo) {
+      const repliedMessage = await Message.findOne({ _id: replyTo, chat: chatId });
+      if (!repliedMessage) {
+        return res.status(400).json({ message: "Invalid reply target" });
+      }
+    }
+
     let message = await Message.create({
       sender: req.user._id,
       content: content || "",
@@ -28,42 +37,25 @@ export const sendMessage = async (req, res) => {
       replyTo: replyTo || null,
     });
 
-    // 2️⃣ Populate sender & chat
     message = await message.populate("sender", "name email avatar");
     message = await message.populate("chat");
     message = await message.populate("replyTo", "content image sender isDeleted");
 
-    // 3️⃣ Update last message in Chat
-    await Chat.findByIdAndUpdate(chatId, {
-      lastMessage: message._id,
-    });
+    await Chat.findByIdAndUpdate(chatId, { lastMessage: message._id });
 
-    // 4️⃣ 🔥 BACKEND UNREAD LOGIC
-    // Sender ke alawa sabke unread +1
     await ChatUser.updateMany(
-      {
-        chat: chatId,
-        user: { $ne: req.user._id },
-      },
-      {
-        $inc: { unreadCount: 1 },
-      },
+      { chat: chatId, user: { $ne: req.user._id } },
+      { $inc: { unreadCount: 1 } },
     );
 
-    // Sender ka unread hamesha 0
     await ChatUser.findOneAndUpdate(
-      {
-        chat: chatId,
-        user: req.user._id,
-      },
-      {
-        unreadCount: 0,
-        lastSeenAt: new Date(),
-      },
+      { chat: chatId, user: req.user._id },
+      { unreadCount: 0, lastSeenAt: new Date() },
     );
 
     res.status(201).json(message);
 
+    // Best-effort embedding remains asynchronous; message persistence is not blocked.
     embedMessageInBackground(message._id, content || (image ? "[image]" : ""));
   } catch (error) {
     console.error("Send message error:", error);
@@ -78,9 +70,13 @@ export const sendMessage = async (req, res) => {
  */
 export const fetchMessages = async (req, res) => {
   try {
-    const messages = await Message.find({
-      chat: req.params.chatId,
-    })
+    const { chatId } = req.params;
+
+    if (!(await isChatMember(chatId, req.user._id))) {
+      return res.status(404).json({ message: "Chat not found" });
+    }
+
+    const messages = await Message.find({ chat: chatId })
       .populate("sender", "name email avatar")
       .populate("chat")
       .sort({ createdAt: 1 });
@@ -107,18 +103,30 @@ export const markMessagesSeen = async (req, res) => {
   const { chatId } = req.params;
   const userId = req.user._id;
 
-  await Message.updateMany(
-    {
-      chat: chatId,
-      sender: { $ne: userId }, // 👈 sender ke messages hi
-      seenBy: { $ne: userId }, // 👈 already seen nahi
-    },
-    {
-      $addToSet: { seenBy: userId }, // 👈 no duplicates
-    },
-  );
+  try {
+    if (!(await isChatMember(chatId, userId))) {
+      return res.status(404).json({ message: "Chat not found" });
+    }
 
-  res.json({ success: true });
+    await Message.updateMany(
+      {
+        chat: chatId,
+        sender: { $ne: userId },
+        seenBy: { $ne: userId },
+      },
+      { $addToSet: { seenBy: userId } },
+    );
+
+    await ChatUser.findOneAndUpdate(
+      { chat: chatId, user: userId },
+      { unreadCount: 0, lastSeenAt: new Date() },
+    );
+
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Mark messages seen error:", error);
+    res.status(500).json({ message: "Server error" });
+  }
 };
 
 /**
@@ -136,8 +144,9 @@ export const deleteMessage = async (req, res) => {
 
   try {
     const message = await Message.findById(messageId);
+    if (!message) return res.status(404).json({ message: "Message not found" });
 
-    if (!message) {
+    if (!(await isChatMember(message.chat, userId))) {
       return res.status(404).json({ message: "Message not found" });
     }
 
@@ -150,26 +159,19 @@ export const deleteMessage = async (req, res) => {
     message.deletedBy = userId;
     message.content = "";
     message.image = "";
-
     await message.save();
 
-    // ✅ SAFE SOCKET EMIT
     if (req.io) {
-      console.log("🔥 Emitting delete event", message._id, message.chat);
       req.io.to(message.chat.toString()).emit("message deleted", {
         messageId: message._id,
         isDeleted: true,
         content: "This message was deleted",
       });
-    } else {
-      console.log("⚠️ req.io not found");
     }
 
-    res.status(200).json({
-      message: "Message deleted successfully",
-    });
+    res.status(200).json({ message: "Message deleted successfully" });
   } catch (error) {
-    console.error("🔥 Delete message error:", error);
+    console.error("Delete message error:", error);
     res.status(500).json({ message: "Server error" });
   }
 };
@@ -184,38 +186,27 @@ export const reportMessage = async (req, res) => {
 
   try {
     const message = await Message.findById(messageId);
+    if (!message) return res.status(404).json({ message: "Message not found" });
 
-    if (!message) {
+    if (!(await isChatMember(message.chat, userId))) {
       return res.status(404).json({ message: "Message not found" });
     }
 
-    // 🚫 ❗ NEW: Prevent reporting own message
     if (message.sender.toString() === userId.toString()) {
-      return res.status(400).json({
-        message: "You cannot report your own message",
-      });
+      return res.status(400).json({ message: "You cannot report your own message" });
     }
 
-    // ❌ prevent duplicate report
     const alreadyReported = message.reports.find(
-      (r) => r.reportedBy.toString() === userId.toString(),
+      (report) => report.reportedBy.toString() === userId.toString(),
     );
-
     if (alreadyReported) {
       return res.status(400).json({ message: "Already reported" });
     }
 
-    // ✅ push report
-    message.reports.push({
-      reportedBy: userId,
-      reason,
-    });
-
+    message.reports.push({ reportedBy: userId, reason });
     await message.save();
 
-    res.status(200).json({
-      message: "Message reported successfully",
-    });
+    res.status(200).json({ message: "Message reported successfully" });
   } catch (error) {
     console.error("Report message error:", error);
     res.status(500).json({ message: "Server error" });
@@ -227,26 +218,17 @@ export const editMessage = async (req, res) => {
   const userId = req.user._id;
 
   if (!messageId || !newContent) {
-    return res.status(400).json({
-      message: "MessageId and newContent required",
-    });
+    return res.status(400).json({ message: "MessageId and newContent required" });
   }
 
   try {
     const message = await Message.findById(messageId);
+    if (!message) return res.status(404).json({ message: "Message not found" });
 
-    if (!message) {
+    if (!(await isChatMember(message.chat, userId))) {
       return res.status(404).json({ message: "Message not found" });
     }
 
-    // ✅ NOW safe to use message
-    const diff = Date.now() - new Date(message.createdAt).getTime();
-
-    if (diff > 10 * 60 * 1000) {
-      return res.status(400).json({ message: "Edit time expired" });
-    }
-
-    // 🔒 Only sender can edit
     if (message.sender.toString() !== userId.toString()) {
       return res.status(403).json({ message: "Not allowed" });
     }
@@ -255,10 +237,14 @@ export const editMessage = async (req, res) => {
       return res.status(400).json({ message: "Cannot edit deleted message" });
     }
 
+    const ageMs = Date.now() - new Date(message.createdAt).getTime();
+    if (ageMs > 10 * 60 * 1000) {
+      return res.status(400).json({ message: "Edit time expired" });
+    }
+
     message.content = newContent;
     message.isEdited = true;
     message.editedAt = new Date();
-
     await message.save();
 
     if (req.io && message.chat) {
@@ -269,13 +255,9 @@ export const editMessage = async (req, res) => {
       });
     }
 
-    res.status(200).json({
-      message: "Message updated",
-      data: message,
-    });
-
-  } catch (err) {
-    console.error("🔥 Edit message error:", err);
+    res.status(200).json({ message: "Message updated", data: message });
+  } catch (error) {
+    console.error("Edit message error:", error);
     res.status(500).json({ message: "Server error" });
   }
 };
