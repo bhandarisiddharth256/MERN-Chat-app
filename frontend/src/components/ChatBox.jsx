@@ -78,10 +78,9 @@ function ChatBox() {
         const res = await api.get(`/api/messages/${currentChatId}${cursor}`);
         if (!active) return;
 
-        if (!latestMessageId) {
-          messagesRef.current = res.data;
-          setMessages(res.data);
-        } else if (res.data.length) {
+        if (res.data.length) {
+          // Merge rather than replace: a live message can arrive while the
+          // initial history request is still in flight.
           setMessages((prev) => {
             const merged = new Map(prev.map((message) => [message._id, message]));
             res.data.forEach((message) => merged.set(message._id, message));
