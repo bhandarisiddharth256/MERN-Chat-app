@@ -143,7 +143,7 @@ function MessageInput({
           uploadedImagesRef.current.set(file, imageUrl);
         }
 
-        const idempotencyKey = `image:${chatId}:${replyToId || "none"}:${file.name}:${file.size}:${file.lastModified}`;
+        const idempotencyKey = file;
         const res = await postWithRetry({
           content: "",
           image: imageUrl,
