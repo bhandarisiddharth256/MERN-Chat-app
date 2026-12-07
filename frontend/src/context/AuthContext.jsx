@@ -21,36 +21,20 @@ export const AuthProvider = ({ children }) => {
     setLoading(false);
   }, []);
 
-  // Connect only after a valid session token is available.
+  // Keep the socket's credentials in sync; the Chat page owns its lifecycle.
   useEffect(() => {
-    if (!user?.token) {
-      socket.disconnect();
-      return undefined;
-    }
-
-    socket.auth = { token: user.token };
-    socket.connect();
-
-    return () => socket.disconnect();
+    socket.auth = user?.token ? { token: user.token } : {};
+    if (!user?.token) socket.disconnect();
   }, [user]);
 
   const register = async (name, email, password) => {
-    const res = await api.post("/api/auth/register", {
-      name,
-      email,
-      password,
-    });
-
+    const res = await api.post("/api/auth/register", { name, email, password });
     localStorage.setItem("user", JSON.stringify(res.data));
     setUser(res.data);
   };
 
   const login = async (email, password) => {
-    const res = await api.post("/api/auth/login", {
-      email,
-      password,
-    });
-
+    const res = await api.post("/api/auth/login", { email, password });
     localStorage.setItem("user", JSON.stringify(res.data));
     setUser(res.data);
   };
