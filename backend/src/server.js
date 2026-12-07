@@ -15,8 +15,8 @@ import translateRoutes from "./routes/translateRoutes.js";
 
 dotenv.config();
 
-// 🔗 Connect DB
-connectDB();
+// Connect to MongoDB and ensure required indexes before serving traffic.
+await connectDB();
 
 const app = express();
 const server = http.createServer(app);
