@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import api from "../api/axios";
+import { socket } from "../socket/socket";
 
 const AuthContext = createContext(null);
 
@@ -20,43 +21,35 @@ export const AuthProvider = ({ children }) => {
     setLoading(false);
   }, []);
 
-  // Register
+  // Keep the socket's credentials in sync; the Chat page owns its lifecycle.
+  useEffect(() => {
+    socket.auth = user?.token ? { token: user.token } : {};
+    if (!user?.token) socket.disconnect();
+  }, [user]);
+
   const register = async (name, email, password) => {
-    const res = await api.post("/api/auth/register", {
-      name,
-      email,
-      password,
-    });
-
+    const res = await api.post("/api/auth/register", { name, email, password });
     localStorage.setItem("user", JSON.stringify(res.data));
     setUser(res.data);
   };
 
-  // Login
   const login = async (email, password) => {
-    const res = await api.post("/api/auth/login", {
-      email,
-      password,
-    });
-
+    const res = await api.post("/api/auth/login", { email, password });
     localStorage.setItem("user", JSON.stringify(res.data));
     setUser(res.data);
   };
 
-  // Logout
   const logout = () => {
+    socket.disconnect();
     localStorage.removeItem("user");
     setUser(null);
   };
 
   return (
-    <AuthContext.Provider
-      value={{ user, loading, register, login, logout }}
-    >
+    <AuthContext.Provider value={{ user, loading, register, login, logout }}>
       {children}
     </AuthContext.Provider>
   );
 };
 
-// Custom hook
 export const useAuth = () => useContext(AuthContext);

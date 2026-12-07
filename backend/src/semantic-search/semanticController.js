@@ -1,5 +1,6 @@
 import Message from "../models/Message.js";
 import { embedText } from "./semanticService.js";
+import { isChatMember } from "../utils/chatAccess.js";
 
 const cosineSimilarity = (a, b) => {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) {
@@ -32,8 +33,19 @@ export const semanticSearch = async (req, res) => {
   if (!query || !chatId) {
     return res.status(400).json({ message: "query and chatId are required" });
   }
+  if (typeof query !== "string" || query.length > 300) {
+    return res.status(400).json({ message: "query must be a string of at most 300 characters" });
+  }
 
   try {
+    if (!(await isChatMember(chatId, req.user._id))) {
+      return res.status(404).json({ message: "Chat not found" });
+    }
+
+    const safeLimit = Math.min(Math.max(Number.parseInt(limit, 10) || 10, 1), 50);
+    const safeMinScore = Number.isFinite(Number(minScore))
+      ? Math.min(Math.max(Number(minScore), 0), 1)
+      : 0.6;
     // 1. Fetch exact matches (keyword search)
     const exactMatches = await Message.find({
       chat: chatId,
@@ -66,7 +78,7 @@ export const semanticSearch = async (req, res) => {
             score: score === null ? -1 : score,
           };
         })
-        .filter((item) => item.score !== -1 && item.score >= Number(minScore));
+        .filter((item) => item.score !== -1 && item.score >= safeMinScore);
     }
 
     // 3. Merge and deduplicate
@@ -94,7 +106,7 @@ export const semanticSearch = async (req, res) => {
     // Convert map to sorted array
     const sortedResults = Array.from(mergedResultsMap.values())
       .sort((a, b) => b.score - a.score)
-      .slice(0, Number(limit))
+      .slice(0, safeLimit)
       .map(({ message, score }) => ({
         ...message.toObject(),
         similarityScore: score,

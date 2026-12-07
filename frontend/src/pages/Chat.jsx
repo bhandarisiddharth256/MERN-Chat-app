@@ -10,28 +10,30 @@ function Chat() {
   const { setOnlineUsers } = useChat();
 
   useEffect(() => {
-    if (!user) return;
+    if (!user?.token) return undefined;
 
-    socket.connect();
-    socket.emit("setup", user);
+    const handleUserOnline = (userId) => {
+      setOnlineUsers((prev) => (
+        prev.includes(userId) ? prev : [...prev, userId]
+      ));
+    };
 
-    socket.on("user online", (userId) => {
-      setOnlineUsers((prev) => {
-        if (prev.includes(userId)) return prev;
-        return [...prev, userId];
-      });
-    });
-
-    socket.on("user offline", (userId) => {
+    const handleUserOffline = (userId) => {
       setOnlineUsers((prev) => prev.filter((id) => id !== userId));
-    });
+    };
+
+    socket.auth = { token: user.token };
+    socket.on("user online", handleUserOnline);
+    socket.on("user offline", handleUserOffline);
+    socket.connect();
+    socket.emit("setup");
 
     return () => {
-      socket.off("user online");
-      socket.off("user offline");
+      socket.off("user online", handleUserOnline);
+      socket.off("user offline", handleUserOffline);
       socket.disconnect();
     };
-  }, [user, setOnlineUsers]);
+  }, [user?.token, setOnlineUsers]);
 
   return (
     <div className="h-screen flex bg-gray-900 text-white">
