@@ -86,36 +86,9 @@ const setupSocket = (server) => {
       if (typeof chatId === "string") socket.leave(chatId);
     });
 
-    socket.on("new message", async (payload) => {
-      try {
-        const messageId = getId(payload);
-        if (!messageId || !mongoose.isValidObjectId(messageId)) return;
-
-        // Never relay client-authored message data. Re-read the persisted message
-        // and verify that the authenticated sender owns it and belongs to its chat.
-        const message = await Message.findOne({
-          _id: messageId,
-          sender: userId,
-        })
-          .populate("sender", "name email avatar")
-          .populate("chat");
-
-        if (!message || !(await isMember(message.chat._id, userId))) return;
-
-        const chat = await Chat.findById(message.chat._id).select("users");
-        if (!chat) return;
-
-        const safeMessage = message.toObject();
-        chat.users.forEach((memberId) => {
-          const recipientId = getId(memberId);
-          if (recipientId !== userId) {
-            socket.to(recipientId).emit("message received", safeMessage);
-          }
-        });
-      } catch (error) {
-        console.error("New message socket event error:", error.message);
-      }
-    });
+    // Message broadcasts are emitted by the authenticated REST controller
+    // only after persistence. Client-originated relay events are intentionally
+    // not accepted, preventing duplicate notifications on client retries.
 
     socket.on("chat seen", async (chatId) => {
       try {
