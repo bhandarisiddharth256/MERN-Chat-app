@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import api from "../api/axios";
+import { socket } from "../socket/socket";
 
 const AuthContext = createContext(null);
 
@@ -20,7 +21,19 @@ export const AuthProvider = ({ children }) => {
     setLoading(false);
   }, []);
 
-  // Register
+  // Connect only after a valid session token is available.
+  useEffect(() => {
+    if (!user?.token) {
+      socket.disconnect();
+      return undefined;
+    }
+
+    socket.auth = { token: user.token };
+    socket.connect();
+
+    return () => socket.disconnect();
+  }, [user]);
+
   const register = async (name, email, password) => {
     const res = await api.post("/api/auth/register", {
       name,
@@ -32,7 +45,6 @@ export const AuthProvider = ({ children }) => {
     setUser(res.data);
   };
 
-  // Login
   const login = async (email, password) => {
     const res = await api.post("/api/auth/login", {
       email,
@@ -43,20 +55,17 @@ export const AuthProvider = ({ children }) => {
     setUser(res.data);
   };
 
-  // Logout
   const logout = () => {
+    socket.disconnect();
     localStorage.removeItem("user");
     setUser(null);
   };
 
   return (
-    <AuthContext.Provider
-      value={{ user, loading, register, login, logout }}
-    >
+    <AuthContext.Provider value={{ user, loading, register, login, logout }}>
       {children}
     </AuthContext.Provider>
   );
 };
 
-// Custom hook
 export const useAuth = () => useContext(AuthContext);
