@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 import User from "../models/User.js";
 import Chat from "../models/Chat.js";
 import ChatUser from "../models/ChatUser.js";
+import Message from "../models/Message.js";
 
 const allowedOrigins = [
   "http://localhost:5173",
@@ -25,7 +26,6 @@ const setupSocket = (server) => {
     },
   });
 
-  // Authenticate every socket before it can receive or emit application events.
   io.use(async (socket, next) => {
     try {
       const token = socket.handshake.auth?.token;
@@ -33,12 +33,11 @@ const setupSocket = (server) => {
 
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       const user = await User.findById(decoded.id).select("_id");
-
       if (!user) return next(new Error("User not found"));
 
       socket.data.userId = user._id.toString();
       next();
-    } catch (error) {
+    } catch {
       next(new Error("Invalid or expired authentication token"));
     }
   });
@@ -47,6 +46,12 @@ const setupSocket = (server) => {
     if (!mongoose.isValidObjectId(chatId)) return false;
     return Boolean(await Chat.exists({ _id: chatId, users: userId }));
   };
+
+  const getCurrentChat = async (chatId) =>
+    Chat.findById(chatId)
+      .populate("users", "name email avatar")
+      .populate("groupAdmin", "name email avatar")
+      .populate("lastMessage");
 
   io.on("connection", async (socket) => {
     const userId = socket.data.userId;
@@ -62,8 +67,7 @@ const setupSocket = (server) => {
       console.error("Socket presence connect error:", error.message);
     }
 
-    // Retained for compatibility with clients that emit setup after connecting.
-    // The user identity always comes from the verified JWT, never the payload.
+    // Identity comes only from the verified handshake token.
     socket.on("setup", () => socket.emit("connected"));
 
     socket.on("join chat", async (chatId) => {
@@ -82,23 +86,30 @@ const setupSocket = (server) => {
       if (typeof chatId === "string") socket.leave(chatId);
     });
 
-    socket.on("new message", async (newMessage) => {
+    socket.on("new message", async (payload) => {
       try {
-        const chatId = getId(newMessage?.chat);
-        const senderId = getId(newMessage?.sender);
-        if (!chatId || senderId !== userId) return;
+        const messageId = getId(payload);
+        if (!messageId || !mongoose.isValidObjectId(messageId)) return;
 
-        const chat = await Chat.findOne({
-          _id: chatId,
-          users: userId,
-        }).select("users");
+        // Never relay client-authored message data. Re-read the persisted message
+        // and verify that the authenticated sender owns it and belongs to its chat.
+        const message = await Message.findOne({
+          _id: messageId,
+          sender: userId,
+        })
+          .populate("sender", "name email avatar")
+          .populate("chat");
 
+        if (!message || !(await isMember(message.chat._id, userId))) return;
+
+        const chat = await Chat.findById(message.chat._id).select("users");
         if (!chat) return;
 
+        const safeMessage = message.toObject();
         chat.users.forEach((memberId) => {
           const recipientId = getId(memberId);
           if (recipientId !== userId) {
-            socket.to(recipientId).emit("message received", newMessage);
+            socket.to(recipientId).emit("message received", safeMessage);
           }
         });
       } catch (error) {
@@ -120,29 +131,43 @@ const setupSocket = (server) => {
       }
     });
 
-    const relayToChat = async (eventName, payload, outgoingEvent = eventName) => {
-      const chatId = getId(payload?._id || payload?.chatId || payload);
-      if (!chatId || !(await isMember(chatId, userId))) return false;
-      socket.to(chatId).emit(outgoingEvent, payload);
-      return true;
-    };
+    socket.on("group rename", async (payload) => {
+      try {
+        const chatId = getId(payload?._id || payload?.chatId);
+        if (!chatId || !(await isMember(chatId, userId))) return;
 
-    socket.on("group rename", (chat) => {
-      relayToChat("group rename", chat, "group renamed").catch((error) =>
-        console.error("Group rename socket error:", error.message),
-      );
+        const chat = await Chat.findById(chatId);
+        if (!chat || !chat.isGroupChat || getId(chat.groupAdmin) !== userId) return;
+
+        const currentChat = await getCurrentChat(chatId);
+        socket.to(chatId).emit("group renamed", currentChat);
+      } catch (error) {
+        console.error("Group rename socket error:", error.message);
+      }
     });
 
-    socket.on("group updated", (chat) => {
-      relayToChat("group updated", chat).catch((error) =>
-        console.error("Group update socket error:", error.message),
-      );
+    socket.on("group updated", async (payload) => {
+      try {
+        const chatId = getId(payload?._id || payload?.chatId);
+        if (!chatId || !(await isMember(chatId, userId))) return;
+
+        const currentChat = await getCurrentChat(chatId);
+        if (currentChat) socket.to(chatId).emit("group updated", currentChat);
+      } catch (error) {
+        console.error("Group update socket error:", error.message);
+      }
     });
 
-    socket.on("group left", ({ chatId } = {}) => {
-      relayToChat("group left", { chatId }, "group updated").catch((error) =>
-        console.error("Group leave socket error:", error.message),
-      );
+    socket.on("group left", async ({ chatId } = {}) => {
+      try {
+        if (!mongoose.isValidObjectId(chatId)) return;
+        // The sender has already left, so only broadcast the current persisted
+        // group state to the remaining members.
+        const currentChat = await getCurrentChat(chatId);
+        if (currentChat) socket.to(chatId).emit("group updated", currentChat);
+      } catch (error) {
+        console.error("Group leave socket error:", error.message);
+      }
     });
 
     socket.on("typing", async (chatId, userName) => {
@@ -167,7 +192,6 @@ const setupSocket = (server) => {
 
     socket.on("disconnect", async () => {
       try {
-        // A user is offline only after their final tab/device disconnects.
         const activeSockets = await io.in(userId).allSockets();
         if (activeSockets.size !== 0) return;
 
