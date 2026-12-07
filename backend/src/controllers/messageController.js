@@ -10,15 +10,46 @@ import { embedMessageInBackground } from "../semantic-search/semanticService.js"
  * @access  Private
  */
 export const sendMessage = async (req, res) => {
-  const { content, chatId, image, replyTo } = req.body;
+  const { content, chatId, image, replyTo, clientMessageId } = req.body;
 
   if (!chatId || (!content && !image)) {
     return res.status(400).json({ message: "Message must have text or image" });
   }
 
+  if (
+    clientMessageId !== undefined &&
+    (typeof clientMessageId !== "string" ||
+      !clientMessageId.trim() ||
+      clientMessageId.length > 100)
+  ) {
+    return res.status(400).json({ message: "Invalid clientMessageId" });
+  }
+
   try {
     if (!(await isChatMember(chatId, req.user._id))) {
       return res.status(403).json({ message: "You are not a member of this chat" });
+    }
+
+    if (clientMessageId) {
+      const existingMessage = await Message.findOne({
+        sender: req.user._id,
+        clientMessageId: clientMessageId.trim(),
+      });
+
+      if (existingMessage) {
+        if (existingMessage.chat.toString() !== chatId.toString()) {
+          return res.status(409).json({
+            message: "clientMessageId has already been used for another chat",
+          });
+        }
+
+        const existingResponse = await existingMessage
+          .populate("sender", "name email avatar")
+          .then((doc) => doc.populate("chat"))
+          .then((doc) => doc.populate("replyTo", "content image sender isDeleted"));
+
+        return res.status(200).json(existingResponse);
+      }
     }
 
     if (replyTo) {
@@ -28,14 +59,35 @@ export const sendMessage = async (req, res) => {
       }
     }
 
-    let message = await Message.create({
-      sender: req.user._id,
-      content: content || "",
-      image: image || "",
-      chat: chatId,
-      seenBy: [],
-      replyTo: replyTo || null,
-    });
+    let message;
+    try {
+      message = await Message.create({
+        sender: req.user._id,
+        content: content || "",
+        image: image || "",
+        chat: chatId,
+        seenBy: [],
+        replyTo: replyTo || null,
+        ...(clientMessageId ? { clientMessageId: clientMessageId.trim() } : {}),
+      });
+    } catch (createError) {
+      // Two retries can race before either request sees the other's insert.
+      if (createError.code !== 11000 || !clientMessageId) throw createError;
+
+      const existingMessage = await Message.findOne({
+        sender: req.user._id,
+        clientMessageId: clientMessageId.trim(),
+      });
+      if (!existingMessage || existingMessage.chat.toString() !== chatId.toString()) {
+        return res.status(409).json({ message: "Message idempotency conflict" });
+      }
+
+      const existingResponse = await existingMessage
+        .populate("sender", "name email avatar")
+        .then((doc) => doc.populate("chat"))
+        .then((doc) => doc.populate("replyTo", "content image sender isDeleted"));
+      return res.status(200).json(existingResponse);
+    }
 
     message = await message.populate("sender", "name email avatar");
     message = await message.populate("chat");
