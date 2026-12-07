@@ -8,6 +8,13 @@ const messageSchema = mongoose.Schema(
       required: true,
     },
 
+    // Stable client-generated key used to make retried sends idempotent.
+    clientMessageId: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+    },
+
     content: {
       type: String,
       trim: true,
@@ -79,6 +86,15 @@ const messageSchema = mongoose.Schema(
   },
   {
     timestamps: true,
+  },
+);
+
+// A retry from the same sender must resolve to the original message.
+messageSchema.index(
+  { sender: 1, clientMessageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMessageId: { $type: "string" } },
   },
 );
 
