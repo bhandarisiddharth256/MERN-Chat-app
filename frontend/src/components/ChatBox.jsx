@@ -66,19 +66,27 @@ function ChatBox() {
     setEditingMessageId(null);
     setEditText("");
 
+    let active = true;
+
     const fetchMessages = async () => {
       try {
         const res = await api.get(`/api/messages/${currentChatId}`);
+        if (!active) return;
         setMessages(res.data);
-        socket.emit("join chat", currentChatId);
+        if (socket.connected) socket.emit("join chat", currentChatId);
       } catch (err) {
         console.error("Error fetching messages:", err);
       }
     };
 
+    // Initial history load and reconnect sync: the database is the source
+    // of truth, so missed Socket.IO notifications are recovered here.
     fetchMessages();
+    socket.on("connect", fetchMessages);
 
     return () => {
+      active = false;
+      socket.off("connect", fetchMessages);
       socket.emit("leave chat", currentChatId);
     };
   }, [selectedChat?._id]);
