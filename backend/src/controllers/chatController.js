@@ -1,6 +1,7 @@
 import Chat from "../models/Chat.js";
 import User from "../models/User.js";
 import ChatUser from "../models/ChatUser.js";
+import { isChatMember } from "../utils/chatAccess.js";
 /**
  * @desc    Create or fetch one-to-one chat
  * @route   POST /api/chats
@@ -186,6 +187,10 @@ export const renameGroup = async (req, res) => {
 
 export const markChatAsRead = async (req, res) => {
   const { chatId } = req.params;
+
+  if (!(await isChatMember(chatId, req.user._id))) {
+    return res.status(404).json({ message: "Chat not found" });
+  }
 
   await ChatUser.findOneAndUpdate(
     { chat: chatId, user: req.user._id },
