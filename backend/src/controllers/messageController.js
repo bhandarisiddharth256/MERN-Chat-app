@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Message from "../models/Message.js";
 import Chat from "../models/Chat.js";
 import ChatUser from "../models/ChatUser.js";
@@ -128,10 +129,39 @@ export const fetchMessages = async (req, res) => {
       return res.status(404).json({ message: "Chat not found" });
     }
 
-    const messages = await Message.find({ chat: chatId })
+    let messageFilter = { chat: chatId };
+    const afterId = req.query.after;
+
+    if (afterId) {
+      if (!mongoose.isValidObjectId(afterId)) {
+        return res.status(400).json({ message: "Invalid message cursor" });
+      }
+
+      const cursorMessage = await Message.findOne({
+        _id: afterId,
+        chat: chatId,
+      }).select("_id createdAt");
+
+      if (!cursorMessage) {
+        return res.status(400).json({ message: "Message cursor not found in this chat" });
+      }
+
+      messageFilter = {
+        chat: chatId,
+        $or: [
+          { createdAt: { $gt: cursorMessage.createdAt } },
+          {
+            createdAt: cursorMessage.createdAt,
+            _id: { $gt: cursorMessage._id },
+          },
+        ],
+      };
+    }
+
+    const messages = await Message.find(messageFilter)
       .populate("sender", "name email avatar")
       .populate("chat")
-      .sort({ createdAt: 1 });
+      .sort({ createdAt: 1, _id: 1 });
 
     const formattedMessages = messages.map((msg) => {
       if (msg.isDeleted) {
