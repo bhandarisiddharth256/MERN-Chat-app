@@ -50,6 +50,7 @@ function ChatBox() {
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
 
   const bottomRef = useRef(null);
+  const messagesRef = useRef([]);
   const translateRef = useRef(null);
   const searchTimeoutRef = useRef(null);
   const highlightTimeoutRef = useRef(null);
@@ -60,6 +61,8 @@ function ChatBox() {
     if (!selectedChat?._id) return;
 
     const currentChatId = selectedChat._id;
+    messagesRef.current = [];
+    setMessages([]);
 
     // Reset reply and edit states when chat changes
     setReplyMessage(null);
@@ -70,9 +73,28 @@ function ChatBox() {
 
     const fetchMessages = async () => {
       try {
-        const res = await api.get(`/api/messages/${currentChatId}`);
+        const latestMessageId = messagesRef.current.at(-1)?._id;
+        const cursor = latestMessageId ? `?after=${latestMessageId}` : "";
+        const res = await api.get(`/api/messages/${currentChatId}${cursor}`);
         if (!active) return;
-        setMessages(res.data);
+
+        if (!latestMessageId) {
+          messagesRef.current = res.data;
+          setMessages(res.data);
+        } else if (res.data.length) {
+          setMessages((prev) => {
+            const merged = new Map(prev.map((message) => [message._id, message]));
+            res.data.forEach((message) => merged.set(message._id, message));
+            const recovered = [...merged.values()].sort(
+              (a, b) =>
+                new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() ||
+                a._id.localeCompare(b._id),
+            );
+            messagesRef.current = recovered;
+            return recovered;
+          });
+        }
+
         if (socket.connected) socket.emit("join chat", currentChatId);
       } catch (err) {
         console.error("Error fetching messages:", err);
@@ -280,6 +302,10 @@ function ChatBox() {
       socket.off("stop typing", handleStopTyping);
     };
   }, [selectedChat?._id, setChats]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   /* ================= SCROLL ================= */
   useEffect(() => {
