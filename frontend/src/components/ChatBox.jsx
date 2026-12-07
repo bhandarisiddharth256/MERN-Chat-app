@@ -50,6 +50,7 @@ function ChatBox() {
   const [highlightedMessageId, setHighlightedMessageId] = useState(null);
 
   const bottomRef = useRef(null);
+  const messagesRef = useRef([]);
   const translateRef = useRef(null);
   const searchTimeoutRef = useRef(null);
   const highlightTimeoutRef = useRef(null);
@@ -60,25 +61,53 @@ function ChatBox() {
     if (!selectedChat?._id) return;
 
     const currentChatId = selectedChat._id;
+    messagesRef.current = [];
+    setMessages([]);
 
     // Reset reply and edit states when chat changes
     setReplyMessage(null);
     setEditingMessageId(null);
     setEditText("");
 
+    let active = true;
+
     const fetchMessages = async () => {
       try {
-        const res = await api.get(`/api/messages/${currentChatId}`);
-        setMessages(res.data);
-        socket.emit("join chat", currentChatId);
+        const latestMessageId = messagesRef.current.at(-1)?._id;
+        const cursor = latestMessageId ? `?after=${latestMessageId}` : "";
+        const res = await api.get(`/api/messages/${currentChatId}${cursor}`);
+        if (!active) return;
+
+        if (res.data.length) {
+          // Merge rather than replace: a live message can arrive while the
+          // initial history request is still in flight.
+          setMessages((prev) => {
+            const merged = new Map(prev.map((message) => [message._id, message]));
+            res.data.forEach((message) => merged.set(message._id, message));
+            const recovered = [...merged.values()].sort(
+              (a, b) =>
+                new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() ||
+                a._id.localeCompare(b._id),
+            );
+            messagesRef.current = recovered;
+            return recovered;
+          });
+        }
+
+        if (socket.connected) socket.emit("join chat", currentChatId);
       } catch (err) {
         console.error("Error fetching messages:", err);
       }
     };
 
+    // Initial history load and reconnect sync: the database is the source
+    // of truth, so missed Socket.IO notifications are recovered here.
     fetchMessages();
+    socket.on("connect", fetchMessages);
 
     return () => {
+      active = false;
+      socket.off("connect", fetchMessages);
       socket.emit("leave chat", currentChatId);
     };
   }, [selectedChat?._id]);
@@ -272,6 +301,10 @@ function ChatBox() {
       socket.off("stop typing", handleStopTyping);
     };
   }, [selectedChat?._id, setChats]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   /* ================= SCROLL ================= */
   useEffect(() => {

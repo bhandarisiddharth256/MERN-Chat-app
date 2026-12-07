@@ -18,7 +18,10 @@ function MessageInput({
   const [previews, setPreviews] = useState([]); // urls
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [sendError, setSendError] = useState("");
 
+  const pendingIdsRef = useRef(new Map());
+  const uploadedImagesRef = useRef(new WeakMap());
   const fileRef = useRef(null);
   const typingTimeoutRef = useRef(null);
 
@@ -46,82 +49,136 @@ function MessageInput({
     setPreviews((prev) => prev.filter((_, i) => i !== index));
   };
 
+  const createClientMessageId = () => {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    return `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  };
+
+  const getPendingId = (key) => {
+    if (!pendingIdsRef.current.has(key)) {
+      pendingIdsRef.current.set(key, createClientMessageId());
+    }
+    return pendingIdsRef.current.get(key);
+  };
+
+  const postWithRetry = async (payload) => {
+    const delays = [500, 1000, 2000];
+    let lastError;
+
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        return await api.post("/api/messages", payload);
+      } catch (error) {
+        lastError = error;
+        const status = error.response?.status;
+        const retryable = !error.response || status >= 500;
+        if (!retryable || attempt === delays.length) throw error;
+
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+      }
+    }
+
+    throw lastError;
+  };
+
   /* =========================
      SEND MESSAGE
      ========================= */
   const sendMessage = async () => {
-    if (!selectedChat) return;
+    if (!selectedChat || uploading) return;
     if (!content.trim() && images.length === 0) return;
 
-    try {
-      socket.emit("stop typing", selectedChat._id);
-      setUploading(true);
+    const chatId = selectedChat._id;
+    const replyToId = replyMessage?._id || null;
 
-      // 🔥 helper to update sidebar
+    try {
+      socket.emit("stop typing", chatId);
+      setUploading(true);
+      setSendError("");
+
       const updateSidebar = (newMessage) => {
         setChats((prev) => {
-          const existing = prev.find((c) => c._id === selectedChat._id);
+          const existing = prev.find((c) => c._id === chatId);
           if (!existing) return prev;
 
-          const updatedChat = {
-            ...existing,
-            lastMessage: newMessage,
-          };
-
           return [
-            updatedChat,
-            ...prev.filter((c) => c._id !== selectedChat._id),
+            { ...existing, lastMessage: newMessage },
+            ...prev.filter((c) => c._id !== chatId),
           ];
         });
       };
 
-      // 🔥 IMAGES
-      for (let i = 0; i < images.length; i++) {
-        const formData = new FormData();
-        formData.append("image", images[i]);
+      const addConfirmedMessage = (message) => {
+        setMessages((prev) =>
+          prev.some((item) => item._id === message._id)
+            ? prev
+            : [...prev, message],
+        );
+        updateSidebar(message);
+        // The server publishes the persisted message after saving it.
+        // The HTTP response confirms that this send was accepted.
+      };
 
-        const uploadRes = await api.post("/api/upload/image", formData, {
-          headers: { "Content-Type": "multipart/form-data" },
-          onUploadProgress: (e) => {
-            const percent = Math.round(
-              ((i + e.loaded / e.total) / images.length) * 100,
-            );
-            setProgress(percent);
-          },
-        });
+      for (let i = 0; i < images.length; i += 1) {
+        const file = images[i];
+        let imageUrl = uploadedImagesRef.current.get(file);
 
-        const res = await api.post("/api/messages", {
+        if (!imageUrl) {
+          const formData = new FormData();
+          formData.append("image", file);
+
+          const uploadRes = await api.post("/api/upload/image", formData, {
+            headers: { "Content-Type": "multipart/form-data" },
+            onUploadProgress: (event) => {
+              if (!event.total) return;
+              const percent = Math.round(
+                ((i + event.loaded / event.total) / images.length) * 100,
+              );
+              setProgress(percent);
+            },
+          });
+
+          imageUrl = uploadRes.data.imageUrl;
+          uploadedImagesRef.current.set(file, imageUrl);
+        }
+
+        const idempotencyKey = file;
+        const res = await postWithRetry({
           content: "",
-          image: uploadRes.data.imageUrl,
-          chatId: selectedChat._id,
-          replyTo: replyMessage?._id || null, // 🔥 NEW
+          image: imageUrl,
+          chatId,
+          replyTo: replyToId,
+          clientMessageId: getPendingId(idempotencyKey),
         });
 
-        setMessages((prev) => [...prev, res.data]);
-        updateSidebar(res.data);
-        socket.emit("new message", res.data);
+        addConfirmedMessage(res.data);
+        pendingIdsRef.current.delete(idempotencyKey);
       }
 
-      // 🔥 TEXT
       if (content.trim()) {
-        const res = await api.post("/api/messages", {
+        const idempotencyKey = `text:${chatId}:${replyToId || "none"}:${content}`;
+        const res = await postWithRetry({
           content,
-          chatId: selectedChat._id,
-          replyTo: replyMessage?._id || null, // 🔥 NEW
+          chatId,
+          replyTo: replyToId,
+          clientMessageId: getPendingId(idempotencyKey),
         });
 
-        setMessages((prev) => [...prev, res.data]);
-        updateSidebar(res.data);
-        socket.emit("new message", res.data);
+        addConfirmedMessage(res.data);
+        pendingIdsRef.current.delete(idempotencyKey);
       }
 
-      // 🔥 RESET
       setContent("");
       setImages([]);
       setPreviews([]);
       setProgress(0);
-      setReplyMessage(null); // 🔥 IMPORTANT
+      setReplyMessage(null);
+      setSendError("");
     } catch (err) {
+      const message =
+        err.response?.data?.message ||
+        "Message could not be confirmed. Your draft is kept—press Send to retry safely.";
+      setSendError(message);
       console.error("Send message error:", err);
     } finally {
       setUploading(false);
@@ -174,6 +231,12 @@ function MessageInput({
             style={{ width: `${progress}%` }}
           />
         </div>
+      )}
+
+      {sendError && (
+        <p role="alert" className="text-xs text-red-400 mb-2">
+          {sendError}
+        </p>
       )}
 
       {/* {replyMessage && (

@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Message from "../models/Message.js";
 import Chat from "../models/Chat.js";
 import ChatUser from "../models/ChatUser.js";
@@ -10,15 +11,46 @@ import { embedMessageInBackground } from "../semantic-search/semanticService.js"
  * @access  Private
  */
 export const sendMessage = async (req, res) => {
-  const { content, chatId, image, replyTo } = req.body;
+  const { content, chatId, image, replyTo, clientMessageId } = req.body;
 
   if (!chatId || (!content && !image)) {
     return res.status(400).json({ message: "Message must have text or image" });
   }
 
+  if (
+    clientMessageId !== undefined &&
+    (typeof clientMessageId !== "string" ||
+      !clientMessageId.trim() ||
+      clientMessageId.length > 100)
+  ) {
+    return res.status(400).json({ message: "Invalid clientMessageId" });
+  }
+
   try {
     if (!(await isChatMember(chatId, req.user._id))) {
       return res.status(403).json({ message: "You are not a member of this chat" });
+    }
+
+    if (clientMessageId) {
+      const existingMessage = await Message.findOne({
+        sender: req.user._id,
+        clientMessageId: clientMessageId.trim(),
+      });
+
+      if (existingMessage) {
+        if (existingMessage.chat.toString() !== chatId.toString()) {
+          return res.status(409).json({
+            message: "clientMessageId has already been used for another chat",
+          });
+        }
+
+        const existingResponse = await existingMessage
+          .populate("sender", "name email avatar")
+          .then((doc) => doc.populate("chat"))
+          .then((doc) => doc.populate("replyTo", "content image sender isDeleted"));
+
+        return res.status(200).json(existingResponse);
+      }
     }
 
     if (replyTo) {
@@ -28,30 +60,73 @@ export const sendMessage = async (req, res) => {
       }
     }
 
-    let message = await Message.create({
-      sender: req.user._id,
-      content: content || "",
-      image: image || "",
-      chat: chatId,
-      seenBy: [],
-      replyTo: replyTo || null,
-    });
+    let message;
+    try {
+      message = await Message.create({
+        sender: req.user._id,
+        content: content || "",
+        image: image || "",
+        chat: chatId,
+        seenBy: [],
+        replyTo: replyTo || null,
+        ...(clientMessageId ? { clientMessageId: clientMessageId.trim() } : {}),
+      });
+    } catch (createError) {
+      // Two retries can race before either request sees the other's insert.
+      if (createError.code !== 11000 || !clientMessageId) throw createError;
+
+      const existingMessage = await Message.findOne({
+        sender: req.user._id,
+        clientMessageId: clientMessageId.trim(),
+      });
+      if (!existingMessage || existingMessage.chat.toString() !== chatId.toString()) {
+        return res.status(409).json({ message: "Message idempotency conflict" });
+      }
+
+      const existingResponse = await existingMessage
+        .populate("sender", "name email avatar")
+        .then((doc) => doc.populate("chat"))
+        .then((doc) => doc.populate("replyTo", "content image sender isDeleted"));
+      return res.status(200).json(existingResponse);
+    }
 
     message = await message.populate("sender", "name email avatar");
     message = await message.populate("chat");
     message = await message.populate("replyTo", "content image sender isDeleted");
 
-    await Chat.findByIdAndUpdate(chatId, { lastMessage: message._id });
+    // The database write is the durable acceptance point. Secondary updates
+    // and live notifications must not make the sender retry a stored message.
+    const sideEffects = await Promise.allSettled([
+      Chat.findByIdAndUpdate(chatId, { lastMessage: message._id }),
+      ChatUser.updateMany(
+        { chat: chatId, user: { $ne: req.user._id } },
+        { $inc: { unreadCount: 1 } },
+      ),
+      ChatUser.findOneAndUpdate(
+        { chat: chatId, user: req.user._id },
+        { unreadCount: 0, lastSeenAt: new Date() },
+      ),
+      Chat.findById(chatId).select("users"),
+    ]);
 
-    await ChatUser.updateMany(
-      { chat: chatId, user: { $ne: req.user._id } },
-      { $inc: { unreadCount: 1 } },
-    );
+    sideEffects.forEach((result) => {
+      if (result.status === "rejected") {
+        console.error("Post-message side effect failed:", result.reason);
+      }
+    });
 
-    await ChatUser.findOneAndUpdate(
-      { chat: chatId, user: req.user._id },
-      { unreadCount: 0, lastSeenAt: new Date() },
-    );
+    // Emit from the server, not from a second client-originated socket event.
+    // This guarantees retries do not broadcast the same message again.
+    const recipientChat =
+      sideEffects[3].status === "fulfilled" ? sideEffects[3].value : null;
+    if (req.io && recipientChat) {
+      const persistedMessage = message.toObject();
+      recipientChat.users.forEach((memberId) => {
+        if (memberId.toString() !== req.user._id.toString()) {
+          req.io.to(memberId.toString()).emit("message received", persistedMessage);
+        }
+      });
+    }
 
     res.status(201).json(message);
 
@@ -76,10 +151,39 @@ export const fetchMessages = async (req, res) => {
       return res.status(404).json({ message: "Chat not found" });
     }
 
-    const messages = await Message.find({ chat: chatId })
+    let messageFilter = { chat: chatId };
+    const afterId = req.query.after;
+
+    if (afterId) {
+      if (!mongoose.isValidObjectId(afterId)) {
+        return res.status(400).json({ message: "Invalid message cursor" });
+      }
+
+      const cursorMessage = await Message.findOne({
+        _id: afterId,
+        chat: chatId,
+      }).select("_id createdAt");
+
+      if (!cursorMessage) {
+        return res.status(400).json({ message: "Message cursor not found in this chat" });
+      }
+
+      messageFilter = {
+        chat: chatId,
+        $or: [
+          { createdAt: { $gt: cursorMessage.createdAt } },
+          {
+            createdAt: cursorMessage.createdAt,
+            _id: { $gt: cursorMessage._id },
+          },
+        ],
+      };
+    }
+
+    const messages = await Message.find(messageFilter)
       .populate("sender", "name email avatar")
       .populate("chat")
-      .sort({ createdAt: 1 });
+      .sort({ createdAt: 1, _id: 1 });
 
     const formattedMessages = messages.map((msg) => {
       if (msg.isDeleted) {
