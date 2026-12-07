@@ -115,9 +115,8 @@ function MessageInput({
             : [...prev, message],
         );
         updateSidebar(message);
-        // Socket.IO is a notification channel; the HTTP response is the
-        // durable server acknowledgement that the message was stored.
-        socket.emit("new message", message);
+        // The server publishes the persisted message after saving it.
+        // The HTTP response confirms that this send was accepted.
       };
 
       for (let i = 0; i < images.length; i += 1) {
